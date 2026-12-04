@@ -7,6 +7,7 @@ import datetime
 import os
 import queue
 import threading
+from collections import deque
 import tkinter as tk
 from tkinter import ttk, messagebox
 
@@ -33,8 +34,12 @@ from faster_whisper import WhisperModel  # noqa: E402
 
 SR = 16000            # Whisper trabaja a 16 kHz
 BLOQUE = 0.25         # segundos por lectura de audio
-SILENCIO_FIN = 0.6    # segundos de silencio para cerrar una frase
-MAX_FRASE = 10        # segundos maximos por fragmento
+SILENCIO_FIN = 0.7    # segundos de silencio para cerrar una frase
+SILENCIO_CORTO = 0.4  # pausa que basta para cerrar cuando la frase ya es larga
+FRASE_LARGA = 8       # a partir de estos segundos se acepta la pausa corta
+MAX_FRASE = 25        # segundos maximos por fragmento (Whisper trabaja con ventanas de 30 s)
+PARCIAL_CADA = 1.0    # cada cuantos segundos se muestra texto en vivo mientras se habla
+PREVIO = 2            # bloques de audio guardados antes de la voz (para no comer la primera silaba)
 UMBRAL = 0.006        # volumen minimo para considerar que hay voz
 
 CARPETA = os.path.join(os.path.expanduser("~"), "Documents", "Transcripciones")
@@ -189,6 +194,23 @@ def es_alucinacion(t, estricto):
             or (estricto and limpio in ALUCINACIONES_EXACTAS))
 
 
+PREGUNTA_INICIOS = (
+    "what", "how", "when", "where", "who", "why", "which", "can you", "could you", "would you", "will you",
+    "do you", "did you", "are you", "is it", "is there", "have you", "can we", "could we", "should we",
+    "qué", "cómo", "cuándo", "cuál", "cuáles", "cuánto", "cuántos", "cuánta", "dónde", "quién", "quiénes",
+    "por qué", "puedes", "podrías", "podrias", "podría", "me puedes", "me podrías", "tienes", "sabes", "tendrías",
+)
+
+
+def es_pregunta(texto):
+    """Filtro rapido: Whisper pone signos de pregunta; si no, se mira como empieza la frase."""
+    t = texto.strip().lower()
+    if "?" in t or "¿" in t:
+        return True
+    t = t.lstrip(" ¿¡\"'(")
+    return any(t.startswith(i + " ") for i in PREGUNTA_INICIOS)
+
+
 def cargar_modelo(nombre):
     """Intenta usar la GPU NVIDIA; si no se puede, usa el procesador."""
     try:
@@ -212,13 +234,92 @@ def dispositivos(pa):
     return mic, loop
 
 
-class Capturador(threading.Thread):
-    """Lee audio de un dispositivo y corta frases usando los silencios."""
+class Segmentador:
+    """Agrupa bloques de audio en frases. Devuelve eventos ("parcial" | "final", inicio, fid, audio):
+    - parcial: lo dicho hasta ahora en la frase abierta (para mostrar texto mientras se habla).
+    - final: frase cerrada por una pausa. Si se alarga demasiado se corta en el punto mas silencioso."""
 
-    def __init__(self, quien, pa, dev, cola, activo, on_error):
+    def __init__(self):
+        self.buf, self.ener = [], []
+        self.previo = deque(maxlen=PREVIO)
+        self.silencio = 0.0
+        self.inicio = None
+        self.fid = 0
+        self.desde_parcial = 0
+
+    def _abrir(self, ahora, previos):
+        self.fid += 1
+        self.desde_parcial = 0
+        self.silencio = 0.0
+        self.buf = [b for b, _ in previos]
+        self.ener = [e for _, e in previos]
+        self.inicio = ahora - datetime.timedelta(seconds=BLOQUE * (len(previos) + 1))
+
+    def _cerrar(self, hasta=None):
+        n = len(self.buf) if hasta is None else hasta
+        ev = ("final", self.inicio, self.fid, np.concatenate(self.buf[:n]))
+        self.buf, self.ener = self.buf[n:], self.ener[n:]
+        return ev
+
+    def alimentar(self, b, ahora=None):
+        ahora = ahora or datetime.datetime.now()
+        eventos = []
+        e = float(np.sqrt(np.mean(b ** 2)))
+        voz = e > UMBRAL
+        if voz and not self.buf:
+            self._abrir(ahora, list(self.previo))
+        if self.buf or voz:
+            self.buf.append(b)
+            self.ener.append(e)
+            self.silencio = 0.0 if voz else self.silencio + BLOQUE
+            self.desde_parcial += 1
+        self.previo.append((b, e))
+        if not self.buf:
+            return eventos
+        dur = len(self.buf) * BLOQUE
+        if self.silencio >= (SILENCIO_CORTO if dur > FRASE_LARGA else SILENCIO_FIN):
+            eventos.append(self._cerrar())
+            self.silencio = 0.0
+        elif dur >= MAX_FRASE:
+            ultimos = self.ener[-int(6 / BLOQUE):]          # cortar donde haya menos ruido
+            corte = len(self.ener) - len(ultimos) + int(np.argmin(ultimos)) + 1
+            eventos.append(self._cerrar(corte))
+            if self.buf:                                    # lo que sobra empieza la frase siguiente
+                self.fid += 1
+                self.desde_parcial = 0
+                self.inicio = ahora - datetime.timedelta(seconds=len(self.buf) * BLOQUE)
+                resto = 0
+                for x in reversed(self.ener):
+                    if x > UMBRAL:
+                        break
+                    resto += 1
+                self.silencio = resto * BLOQUE
+        elif self.desde_parcial * BLOQUE >= PARCIAL_CADA and dur >= 1.0:
+            self.desde_parcial = 0
+            eventos.append(("parcial", self.inicio, self.fid, np.concatenate(self.buf)))
+        return eventos
+
+    def vaciar(self):
+        return [self._cerrar()] if self.buf else []
+
+
+class Capturador(threading.Thread):
+    """Lee audio de un dispositivo y lo entrega por frases (finales) y texto en vivo (parciales)."""
+
+    def __init__(self, quien, pa, dev, cola, activo, on_error, on_parcial=None, on_fin=None):
         super().__init__(daemon=True)
         self.quien, self.pa, self.dev, self.cola = quien, pa, dev, cola
         self.activo, self.on_error = activo, on_error
+        self.on_parcial, self.on_fin = on_parcial, on_fin
+
+    def _emitir(self, ev):
+        tipo, inicio, fid, audio = ev
+        if tipo == "final":
+            if self.on_fin:
+                self.on_fin(self.quien, fid)
+            self.cola.put((inicio, self.quien, audio, fid))
+        elif self.on_parcial:
+            self.on_parcial((inicio, self.quien, audio, fid))
 
     def _a_16k(self, x, rate):
         if rate == SR:
@@ -250,7 +351,7 @@ class Capturador(threading.Thread):
         n = int(SR * BLOQUE)
         resto_crudo = np.zeros(0, np.float32)
         pendiente = np.zeros(0, np.float32)
-        buf, previo, silencio, inicio = [], None, 0.0, None
+        seg = Segmentador()
         try:
             while self.activo.is_set():
                 try:
@@ -266,20 +367,10 @@ class Capturador(threading.Thread):
 
                 while len(pendiente) >= n:
                     b, pendiente = pendiente[:n], pendiente[n:]
-                    voz = np.sqrt(np.mean(b ** 2)) > UMBRAL
-                    if voz and not buf:
-                        inicio = datetime.datetime.now() - datetime.timedelta(seconds=BLOQUE)
-                        if previo is not None:
-                            buf.append(previo)  # no cortar la primera silaba
-                    if buf or voz:
-                        buf.append(b)
-                        silencio = 0.0 if voz else silencio + BLOQUE
-                    previo = b
-                    if buf and (silencio >= SILENCIO_FIN or len(buf) * BLOQUE >= MAX_FRASE):
-                        self.cola.put((inicio, self.quien, np.concatenate(buf)))
-                        buf, silencio = [], 0.0
-            if buf:
-                self.cola.put((inicio, self.quien, np.concatenate(buf)))
+                    for ev in seg.alimentar(b):
+                        self._emitir(ev)
+            for ev in seg.vaciar():
+                self._emitir(ev)
         except Exception as e:
             self.on_error(f"{self.quien}: {e}")
         finally:
@@ -297,6 +388,7 @@ C_CIELO = "#3f9ea3"        # turquesa del cielo
 C_CIELO_OSC = "#2e8388"
 C_PASTO = "#5fa33f"        # verde del pasto
 C_PELO = "#eef2f2"         # pelaje claro
+C_VIVO = "#eaf6f5"         # franja de texto en vivo
 C_TRAD = "#8a5a12"
 C_TRAD_BG = "#fff3d1"
 ESTADOS = {"idle": "#9fb3b5", "busy": "#f0a52b", "live": "#4caf50", "error": "#e5484d"}
@@ -361,6 +453,53 @@ class Asistente:
                     if d.get("total") and d.get("completed"):
                         aviso(f"Descargando modelo de IA... {d['completed'] * 100 // d['total']}%")
 
+    def calentar(self):
+        """Carga el modelo en memoria para que la primera sugerencia no tarde."""
+        try:
+            self._http("/api/generate", {"model": self.MODELO, "prompt": "", "keep_alive": "30m"}, timeout=120).close()
+        except Exception:
+            pass
+
+    def sugerir(self, transcripcion, mensaje, idioma):
+        """Propone 3 posibles respuestas a la pregunta de la otra persona, la conversacion este o no
+        relacionada. Usa la conversacion solo como contexto. Devuelve una lista de textos."""
+        import json, re
+        if len(transcripcion) > 4000:
+            transcripcion = transcripcion[-4000:]
+        contexto = transcripcion.replace(mensaje, "").strip()
+        sistema = (
+            "Eres un asistente que ayuda al usuario durante una llamada. La otra persona le acaba de hacer una "
+            "pregunta y el debe contestarla ahora.\n"
+            f"Escribe EXACTAMENTE 3 posibles respuestas, escritas en {idioma}, en primera persona, como si fueras "
+            "la persona que recibe la llamada (no como un asistente), naturales y de 1 o 2 frases cortas cada una. "
+            "Deben ser DISTINTAS entre si: la 1 es positiva (acepta, dice que si o da la informacion), la 2 es "
+            "negativa (rechaza o dice que no con amabilidad) y la 3 es intermedia (pide mas tiempo, mas detalles o "
+            "propone una alternativa). "
+            "Contesta la pregunta aunque no tenga nada que ver con la conversacion. Si la respuesta necesita un dato "
+            "tuyo que no conoces (precio, fecha, hora, lugar, nombre), escribe un marcador entre corchetes, "
+            "por ejemplo [precio] o [hora]. "
+            "Devuelve las 3 respuestas en el campo 'respuestas'; cada una es una frase completa lista para decir, "
+            "sin numeracion, sin comillas y sin explicaciones.\n\n"
+            "CONVERSACION (solo como contexto, si ayuda):\n" + (contexto or "(sin contexto)"))
+        esquema = {"type": "object", "required": ["respuestas"], "properties": {
+            "respuestas": {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "string"}}}}
+        datos = {"model": self.MODELO, "stream": False, "keep_alive": "30m", "format": esquema,
+                 "messages": [{"role": "system", "content": sistema},
+                              {"role": "user", "content": "Pregunta de la otra persona: " + mensaje}],
+                 "options": {"num_ctx": 4096, "temperature": 0.6, "num_predict": 320}}
+        with self._http("/api/chat", datos, timeout=120) as r:
+            texto = json.load(r).get("message", {}).get("content", "").strip()
+        try:
+            crudas = json.loads(texto).get("respuestas", [])
+        except ValueError:
+            crudas = texto.splitlines()
+        opciones = []
+        for linea in crudas:
+            linea = re.sub(r"^\s*(?:[-*•]|\d+[.)])\s*", "", str(linea)).strip(' "“”')
+            if len(linea) >= 3:
+                opciones.append(linea)
+        return opciones[:3]
+
     def preguntar(self, transcripcion, pregunta, historial, on_texto):
         import json
         if len(transcripcion) > self.MAX_CHARS:
@@ -393,6 +532,7 @@ class Asistente:
 C_CHAT = "#e3efec"        # fondo del chat
 C_MIA = "#d6f3cc"         # globo del usuario (verde suave)
 C_IA = "#ffffff"          # globo de la IA
+C_SUG = "#fff3d1"         # globo de respuesta sugerida
 
 
 class Burbuja(tk.Canvas):
@@ -453,6 +593,13 @@ class App:
         self.ia_ocupada = False
         self.ia_chat = []
         self.etiquetas = []   # labels de mensajes (para ajustar el ajuste de linea al redimensionar)
+        self.parciales = {}   # quien -> ultimo audio de la frase abierta (texto en vivo)
+        self.lock_p = threading.Lock()
+        self.ultima = {}      # quien -> ultima frase ya cerrada (descarta parciales viejos)
+        self.vivo_lbl = {}
+        self.lock_ia = threading.Lock()
+        self.cola_sug = queue.Queue()
+        self.sug_aviso = False   # ya se aviso que la IA no esta disponible
 
         self._estilos()
 
@@ -508,6 +655,10 @@ class App:
         ttk.Checkbutton(opciones, text="Audio de la PC (Ellos)", variable=self.usar_pc).pack(
             side="left", padx=(16, 0))
 
+        self.sugerir = tk.BooleanVar(value=True)
+        ttk.Checkbutton(cfg, text="Sugerir qué responder cuando la otra persona haga una pregunta",
+                        variable=self.sugerir).grid(row=2, column=0, columnspan=4, sticky="w", pady=(10, 0))
+
         tk.Frame(panel, bg=C_BORDE, height=1).pack(fill="x")
         botones = tk.Frame(panel, bg=C_TARJETA)
         botones.pack(fill="x", padx=16, pady=10)
@@ -530,6 +681,8 @@ class App:
         tk.Label(marco, text="TRANSCRIPCIÓN", bg=C_TARJETA, fg=C_SUAVE,
                  font=(FUENTE + " Semibold", 9)).pack(anchor="w", padx=18, pady=(10, 6))
         tk.Frame(marco, bg=C_BORDE, height=1).pack(fill="x")
+        self.vivo = tk.Frame(marco, bg=C_VIVO)   # franja "en vivo": se empaqueta antes para que quede abajo
+        self.vivo.pack(side="bottom", fill="x")
         cuerpo = tk.Frame(marco, bg=C_PELO)
         cuerpo.pack(fill="both", expand=True)
         sb = ttk.Scrollbar(cuerpo, orient="vertical")
@@ -637,13 +790,13 @@ class App:
         self.chat.config(state="disabled")
         self._chat_vacio = True
 
-    def _chat_burbuja(self, texto, mia):
+    def _chat_burbuja(self, texto, mia, color=None):
         t = self.chat
         t.config(state="normal")
         if self._chat_vacio:
             t.delete("1.0", "end")
             self._chat_vacio = False
-        b = Burbuja(t, texto, C_MIA if mia else C_IA, self._ancho_globo(), datetime.datetime.now().strftime("%H:%M"))
+        b = Burbuja(t, texto, color or (C_MIA if mia else C_IA), self._ancho_globo(), datetime.datetime.now().strftime("%H:%M"))
         self.burbujas.append(b)
         self._rueda(b, t)
         pos = t.index("end-1c")
@@ -688,10 +841,11 @@ class App:
             self.set_estado(t)
             self.root.after(0, lambda: self.ia_estado.config(text="preparando…"))
         try:
-            if not self.ia_listo:
-                self.ia.preparar(aviso)
-                self.ia_listo = True
-                self.set_estado("IA lista.")
+            with self.lock_ia:
+                if not self.ia_listo:
+                    self.ia.preparar(aviso)
+                    self.ia_listo = True
+                    self.set_estado("IA lista.")
             tx = "\n".join(f"[{h}] {q}: {t}" for h, q, t in self.historial_tx)
             r = self.ia.preguntar(tx, pregunta, self.ia_chat, en_chat)
             self.ia_chat += [{"role": "user", "content": pregunta}, {"role": "assistant", "content": r}]
@@ -809,6 +963,122 @@ class App:
             self.lbl_cuenta.config(text=f"{self.n_mensajes} mensaje" + ("" if self.n_mensajes == 1 else "s"))
         self.root.after(0, _u)
 
+    def _mostrar_vivo(self, quien, texto, fid=None, trad=None):
+        if fid is not None and fid <= self.ultima.get(quien, 0):
+            return   # esa frase ya se cerro: manda el texto final
+        fila = self.vivo_lbl.get(quien)
+        if not texto:
+            if fila:
+                fila.pack_forget()
+            return
+        if fila is None:
+            fila = tk.Label(self.vivo, bg=C_VIVO, fg=C_CIELO_OSC if quien == "Yo" else "#3f7d28",
+                            font=(FUENTE, 10, "italic"), justify="left", anchor="w", padx=16, pady=6)
+            self.vivo_lbl[quien] = fila
+        extra = f"\n      {(getattr(self, 'destino', None) or '').upper()}:  {trad[-260:]}" if trad else ""
+        fila.config(text=f"●  {quien} · en vivo:  {texto[-260:]}{extra}", wraplength=max(200, self.texto.winfo_width() - 60))
+        if not fila.winfo_ismapped():
+            fila.pack(fill="x")
+
+    def _poner_parcial(self, item):
+        with self.lock_p:
+            self.parciales[item[1]] = item
+
+    def _fin_frase(self, quien, fid):
+        self.ultima[quien] = fid
+        with self.lock_p:
+            self.parciales.pop(quien, None)
+        self.root.after(0, lambda: self._mostrar_vivo(quien, ""))
+
+    def _procesar_parcial(self):
+        with self.lock_p:
+            if not self.parciales or not self.activo.is_set():
+                return
+            _, quien, audio, fid = self.parciales.pop(next(iter(self.parciales)))
+        try:
+            texto, idioma = self._pasada(audio, 1, vad=True)
+        except Exception:
+            return
+        if not texto:
+            return
+        trad = None
+        if self.traductor_activo and idioma != self.destino and fid > self.ultima.get(quien, 0):
+            try:
+                trad = self.traductor.traducir(texto, idioma, self.destino, self.set_estado)
+            except Exception:
+                trad = None
+        self.root.after(0, lambda: self._mostrar_vivo(quien, texto, fid, trad))
+
+    # ---------- sugerencias de respuesta ----------
+    def _asegurar_ia(self):
+        """Arranca Ollama si hace falta. Devuelve False (y avisa una sola vez) si no se puede."""
+        with self.lock_ia:
+            if self.ia_listo:
+                return True
+            try:
+                self.ia.preparar(self.set_estado)
+                self.ia.calentar()
+                self.ia_listo = True
+                return True
+            except Exception as e:
+                if not self.sug_aviso:
+                    self.sug_aviso = True
+                    self.root.after(0, lambda: self._chat_burbuja(f"No se pudo usar la IA para sugerir respuestas: {e}", False))
+                return False
+
+    def _hilo_sugerencias(self, cola):
+        if self.sugerir.get():
+            self._asegurar_ia()   # se prepara desde el inicio para que la primera sugerencia no tarde
+        while True:
+            item = cola.get()
+            if item is None:
+                break
+            if not self.activo.is_set() or cola.qsize() >= 3 or not self._asegurar_ia():
+                continue
+            hora, quien, texto, idioma = item
+            try:
+                self.root.after(0, lambda: self.ia_estado.config(text="pensando una respuesta…"))
+                contexto = "\n".join(f"[{h}] {q}: {t}" for h, q, t in self.historial_tx[-25:])
+                opciones = self.ia.sugerir(contexto, texto, NOMBRES.get(idioma, "español"))
+                trad_p, trad_o = None, [None] * len(opciones)
+                otro = "en" if idioma == "es" else "es"   # preguntas en español: tambien en ingles
+                if opciones:
+                    try:
+                        if self.traductor is None:
+                            self.traductor = Traductor()
+                        if idioma != "es":
+                            trad_p = self.traductor.traducir(texto, idioma, "es", self.set_estado)
+                        trad_o = [self.traductor.traducir(o, idioma, otro, self.set_estado) for o in opciones]
+                    except Exception as e:
+                        self.set_estado(f"Error al traducir la sugerencia: {e}")
+                if opciones:
+                    self._mostrar_sugerencia(hora, texto, idioma, opciones, trad_p, trad_o, otro)
+            except Exception as e:
+                self.set_estado(f"Error al sugerir una respuesta: {e}")
+            finally:
+                if not self.ia_ocupada:
+                    self.root.after(0, lambda: self.ia_estado.config(text="en línea · IA local gratis"))
+
+    def _mostrar_sugerencia(self, hora, texto, idioma, opciones, trad_p, trad_o, otro="es"):
+        etiqueta = "En inglés" if otro == "en" else "En español"
+        nombre = NOMBRES.get(idioma, idioma)
+        extra = "" if idioma == "es" else f" ({nombre})"
+        partes = [f"Pregunta detectada{extra}:", f"“{texto}”"]
+        if trad_p:
+            partes.append(f"En español: {trad_p}")
+        partes += ["", f"Posibles respuestas{extra}:"]
+        for n, (o, t) in enumerate(zip(opciones, trad_o), 1):
+            partes.append(f"{n}. {o}")
+            if t:
+                partes.append(f"    {etiqueta}: {t}")
+        partes += ["", "Son ideas: adáptalas a tu caso antes de usarlas."]
+        self.root.after(0, lambda: self._chat_burbuja("\n".join(partes), False, C_SUG))
+        if self.archivo and not self.archivo.closed:
+            self.archivo.write(f"\n[IA] Pregunta detectada ({hora}): {texto}\n"
+                               + "".join(f"[IA] Posible respuesta {n}: {o}" + (f"  ({otro.upper()}: {t})" if t else "") + "\n"
+                                         for n, (o, t) in enumerate(zip(opciones, trad_o), 1)) + "\n")
+            self.archivo.flush()
+
     def error(self, msg):
         self.root.after(0, lambda: messagebox.showerror("Error", msg))
 
@@ -851,7 +1121,13 @@ class App:
 
         self.cola = queue.Queue()
         self.historial_tx, self.ia_chat = [], []
+        self.ultima = {}
+        with self.lock_p:
+            self.parciales.clear()
+        self.cola_sug = queue.Queue()
+        self.sug_aviso = False
         self.activo.set()
+        threading.Thread(target=self._hilo_sugerencias, args=(self.cola_sug,), daemon=True).start()
         sel = IDIOMAS[self.idioma.get()]
         self.lang = None if sel in (None, "auto") else sel
         self.restringir = sel is None   # solo es/en en el modo automatico clasico
@@ -862,12 +1138,14 @@ class App:
                 self.pa = pyaudio.PyAudio()
             mic, loop = dispositivos(self.pa)
             if self.usar_mic.get():
-                Capturador("Yo", self.pa, mic, self.cola, self.activo, self.error).start()
+                Capturador("Yo", self.pa, mic, self.cola, self.activo, self.error,
+                           self._poner_parcial, self._fin_frase).start()
             if self.usar_pc.get():
                 if loop is None:
                     self.error("No se encontro el audio de salida de la PC (loopback).")
                 else:
-                    Capturador("Ellos", self.pa, loop, self.cola, self.activo, self.error).start()
+                    Capturador("Ellos", self.pa, loop, self.cola, self.activo, self.error,
+                               self._poner_parcial, self._fin_frase).start()
         except Exception as e:
             self.error(f"No se pudo abrir el audio:\n{e}")
 
@@ -876,10 +1154,14 @@ class App:
 
     def _transcribir(self, cola):
         while True:
-            item = cola.get()
+            try:
+                item = cola.get(timeout=0.1)
+            except queue.Empty:
+                self._procesar_parcial()   # sin frases cerradas pendientes: texto en vivo
+                continue
             if item is None:
                 break
-            inicio, quien, audio = item
+            inicio, quien, audio, _fid = item
             try:
                 texto, idioma = self._whisper(audio)
             except Exception as e:
@@ -899,6 +1181,8 @@ class App:
                 self.archivo.write(f"[{hora}] {quien}: {texto}{extra}\n")
                 self.archivo.flush()
             self.historial_tx.append((hora, quien, texto))
+            if self.sugerir.get() and es_pregunta(texto) and (quien == "Ellos" or not self.usar_pc.get()):
+                self.cola_sug.put((hora, quien, texto, idioma))
             self.agregar_linea(hora, quien, texto, traduccion, (self.destino or "").upper())
             pend = cola.qsize()
             if self.activo.is_set():
@@ -940,9 +1224,14 @@ class App:
             import time
             time.sleep(BLOQUE * 2)   # dejar que los capturadores envien lo ultimo
             cola.put(None)
+            self.cola_sug.put(None)
             while not cola.empty():
                 time.sleep(0.2)
             time.sleep(1)
+            with self.lock_p:
+                self.parciales.clear()
+            for q in list(self.vivo_lbl):
+                self.root.after(0, lambda q=q: self._mostrar_vivo(q, ""))
             if self.archivo:
                 self.archivo.close()
             self.set_estado(f"Detenido. Transcripcion guardada en {CARPETA}")
